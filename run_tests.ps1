@@ -38,6 +38,14 @@
 .PARAMETER Version
     Without -Msi: 'latest' (default: the newest passed Orbit build) or a version like 50.4.0.174.
 
+.PARAMETER SourceVersion
+    With -Msi: the Orbit installer version (e.g. 50.4.0.292) whose Artifactory folder is used for
+    the lookups that normally use the msi's own version - the XCBins build (local_policy_config),
+    the XClient commit (HXSim source, the -FakeMaBin commit check). Needed for an msi built
+    outside the installer's Orbit job, e.g. by the Build_MSI_from_XClientInstaller pipeline, which
+    stamps build numbers from 9000 up; pre-flight refuses such an msi without it. Sets
+    XCLIENT_SOURCE_VERSION.
+
 .PARAMETER Label
     Name for the log folder. Default: the msi file name without extension.
 
@@ -76,6 +84,7 @@
 param(
     [string]$Msi,
     [string]$Version = 'latest',
+    [string]$SourceVersion,
     [string]$Label,
     [switch]$WithMA,
     [switch]$KeepInstalled,
@@ -199,6 +208,19 @@ if ($Cleanup) {
         Fail-Preflight 'a reboot is pending from an earlier XClient uninstall (vscore drivers to delete); reboot first.'
     }
     if (-not $env:ARTIFACTORY_USER -or -not $env:ARTIFACTORY_TOKEN) { Fail-Preflight 'set ARTIFACTORY_USER and ARTIFACTORY_TOKEN (HXSim source lookup, mmsutil.exe).' }
+    # The Orbit build looked up on Artifactory: the msi's own version, or -SourceVersion for an msi
+    # built outside the installer's Orbit job (build number >= 9000, see tests\util\artifactory.py).
+    if ($SourceVersion) {
+        if ($SourceVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') { Fail-Preflight "-SourceVersion must look like 50.4.0.292, not '$SourceVersion'" }
+        if ([int]($SourceVersion -split '\.')[-1] -ge 9000) { Fail-Preflight "-SourceVersion $SourceVersion is not an Orbit installer build (build number >= 9000)" }
+        $env:XCLIENT_SOURCE_VERSION = $SourceVersion
+    } else {
+        if ([int]($version -split '\.')[-1] -ge 9000) {
+            Fail-Preflight "the msi's version $version was not built by the installer's Orbit job (build number >= 9000), so it names no Orbit build for the HXSim source / XCBins lookups. Add -SourceVersion <Orbit installer version whose XClient source it matches>, e.g. -SourceVersion 50.4.0.292."
+        }
+        Remove-Item Env:XCLIENT_SOURCE_VERSION -ErrorAction SilentlyContinue
+    }
+    $lookupVersion = if ($SourceVersion) { $SourceVersion } else { $version }
     if ($WithMA) {
         foreach ($f in 'mxAgent.dll', 'mxCore.dll', 'xclient.exe') {
             if (-not (Test-Path (Join-Path $FakeMaBin $f))) { Fail-Preflight "-FakeMaBin $FakeMaBin has no $f" }
@@ -214,7 +236,7 @@ if ($Cleanup) {
         $env:XCLIENT_VERSION = $version
         $msiCommit = (Invoke-RepoPython "from tests.util import artifactory; print(artifactory.xclient_source()[1])" | Select-Object -Last 1).Trim()
         if ($fakeCommit -ne $msiCommit) {
-            Fail-Preflight "-FakeMaBin was built from XClient $fakeCommit, the msi from $msiCommit; build it with tools\fakema\Get-FakeMaMsi.ps1 -Version $version"
+            Fail-Preflight "-FakeMaBin was built from XClient $fakeCommit, the msi from $msiCommit; build it with tools\fakema\Get-FakeMaMsi.ps1 -Version $lookupVersion"
         }
         Write-Host "Fake-MA   : $FakeMaBin (XClient $fakeCommit, as the msi)"
     }
@@ -227,6 +249,7 @@ if ($Cleanup) {
 
     Write-Host "Msi        : $Msi"
     Write-Host "Version    : $version (XCLIENT_VERSION)"
+    if ($SourceVersion) { Write-Host "Source     : $SourceVersion (XCLIENT_SOURCE_VERSION: Orbit build used for the HXSim source / XCBins lookups)" }
     Write-Host "Signature  : $((Get-AuthenticodeSignature $Msi).SignerCertificate.Subject)"
     Write-Host "Logs       : $logDir"
 

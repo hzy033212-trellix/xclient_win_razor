@@ -54,12 +54,24 @@ XCLIENT_VERSION = os.environ.get("XCLIENT_VERSION") or "50.4.0.174"
 assert re.fullmatch(r"\d+\.\d+\.\d+\.\d+", XCLIENT_VERSION), \
     "XCLIENT_VERSION must look like 50.3.0.1501, not {!r}".format(XCLIENT_VERSION)
 
+# The Orbit installer build whose Artifactory folder (msi, XCBins build, XClient commit) is looked
+# up: normally XCLIENT_VERSION itself. An msi built outside the installer's Orbit job (e.g. by the
+# Build_MSI_from_XClientInstaller pipeline) carries its own build number, which names no Orbit
+# build or the wrong one; XCLIENT_SOURCE_VERSION (run_tests.ps1 -SourceVersion) then names the
+# Orbit installer build whose XClient source / binaries it matches.
+SOURCE_VERSION = os.environ.get("XCLIENT_SOURCE_VERSION") or XCLIENT_VERSION
+assert re.fullmatch(r"\d+\.\d+\.\d+\.\d+", SOURCE_VERSION), \
+    "XCLIENT_SOURCE_VERSION must look like 50.4.0.292, not {!r}".format(SOURCE_VERSION)
+# Build numbers from here up are stamped by non-Orbit builds (the Build_MSI pipeline stamps
+# 9000 + its own build number) and never name an Orbit installer build.
+NON_ORBIT_BUILD_MIN = 9000
+
 ARTIFACTORY = "https://artifactory.trellix.com/artifactory/"
 XCLIENT_INSTALLER_REPO = "XClientInstaller-local"
 # Tools downloaded as is: Artifactory path -> local file name (Artifactory names are case-sensitive).
 TOOLS = {"EDRF-tools-local/mmsutil.exe": paths.INSTALL_DIR / "mmsutil.exe"}
 
-MSI_NAME = "xclient_{}_x64.msi".format(XCLIENT_VERSION)
+MSI_NAME = "xclient_{}_x64.msi".format(SOURCE_VERSION)
 
 MA_ZIP = "MA-local/MA_5.8.5/b495.9/MA-WIN 5.8.5 Build 495 Package #9 (ENU-LICENSED-RELEASE-MAIN).zip"
 FRAMEPKG = paths.INSTALL_DIR / "FramePkg_UPD.exe"
@@ -171,7 +183,7 @@ def _extract_folder(archive, folder, dest):
 
 def _local_policy_config_current():
     try:
-        return LOCAL_POLICY_CONFIG_EXE.is_file() and LOCAL_POLICY_CONFIG_STAMP.read_text().strip() == XCLIENT_VERSION
+        return LOCAL_POLICY_CONFIG_EXE.is_file() and LOCAL_POLICY_CONFIG_STAMP.read_text().strip() == SOURCE_VERSION
     except OSError:
         return False
 
@@ -202,7 +214,7 @@ def ensure_ma_tools():
             with zipfile.ZipFile(_download(binaries_zip, Path(scratch) / "xclient_binaries.zip", auth)) as archive:
                 root = _extract_folder(archive, LOCAL_POLICY_CONFIG_DIR.name, LOCAL_POLICY_CONFIG_DIR)
             assert LOCAL_POLICY_CONFIG_EXE.is_file(), "No local_policy_config.exe in {} of the zip".format(root)
-            LOCAL_POLICY_CONFIG_STAMP.write_text(XCLIENT_VERSION)
+            LOCAL_POLICY_CONFIG_STAMP.write_text(SOURCE_VERSION)
             logger.info("Staged %s (from %s of %s)", LOCAL_POLICY_CONFIG_DIR, root, binaries_zip)
 
 
@@ -214,7 +226,12 @@ def _children(folder, auth):
 
 def _msi_artifact(auth):
     """Artifactory path of MSI_NAME: in XClientInstaller-local/WIN_<a.b.c>/b<build>.<n>/, highest <n> first."""
-    release, build = XCLIENT_VERSION.rsplit(".", 1)
+    release, build = SOURCE_VERSION.rsplit(".", 1)
+    if int(build) >= NON_ORBIT_BUILD_MIN:
+        raise AssertionError(
+            "XClient {} was not built by the installer's Orbit job (build number >= {}), so it names no Orbit "
+            "build to look up. Set XCLIENT_SOURCE_VERSION (run_tests.ps1 -SourceVersion) to the Orbit installer "
+            "version whose XClient source it matches, e.g. 50.4.0.292.".format(SOURCE_VERSION, NON_ORBIT_BUILD_MIN))
     base = "{}/WIN_{}".format(XCLIENT_INSTALLER_REPO, release)
     folders = [name for name in _children(base, auth) if re.fullmatch(r"b{}\.\d+".format(build), name)]
     for folder in sorted(folders, key=lambda name: int(name.rsplit(".", 1)[1]), reverse=True):
@@ -258,24 +275,24 @@ def xclient_build():
     """
     try:
         cached = json.loads(XCLIENT_BUILD_CACHE.read_text(encoding="utf-8"))
-        if cached["version"] == XCLIENT_VERSION:
+        if cached["version"] == SOURCE_VERSION:
             return cached
     except (OSError, ValueError, KeyError):
         pass
     auth = _auth()
     assert auth, "Set ARTIFACTORY_USER and ARTIFACTORY_TOKEN: the builds behind XClient {} are looked up " \
-                 "on {}".format(XCLIENT_VERSION, ARTIFACTORY)
+                 "on {}".format(SOURCE_VERSION, ARTIFACTORY)
     msi = _msi_artifact(auth)
     msi_folder = str(PurePosixPath(msi).parent)
     match = XCBINS_ROOT.search(_console_log(msi_folder, _children(msi_folder, auth), auth))
     assert match, "The installer build log in {} names no XCBins build".format(msi_folder)
     xcbins = match.group(1).rstrip("/")
     branch, commit = _xclient_checkout(_console_log(xcbins, _children(xcbins, auth), auth))
-    build = {"version": XCLIENT_VERSION, "msi": msi, "xcbins": xcbins, "branch": branch, "commit": commit}
+    build = {"version": SOURCE_VERSION, "msi": msi, "xcbins": xcbins, "branch": branch, "commit": commit}
     XCLIENT_BUILD_CACHE.parent.mkdir(parents=True, exist_ok=True)
     XCLIENT_BUILD_CACHE.write_text(json.dumps(build, indent=2), encoding="utf-8")
     logger.info("XClient %s: %s, binaries %s, built from XClient %s @ %s",
-                XCLIENT_VERSION, msi, xcbins, branch, commit)
+                SOURCE_VERSION, msi, xcbins, branch, commit)
     return build
 
 
